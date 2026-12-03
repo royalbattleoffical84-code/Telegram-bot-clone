@@ -7,22 +7,15 @@ const { setupAdminPanel } = require('./adminPanel');
 const { setupStaffApply } = require('./staffApply');
 const { setupFeatures } = require('./features');
 const { setupDevelopers } = require('./developers');
-const { setupClones } = require('./clones');
 const ui = require('./ui');
 
 // ---- Persistent storage: restore data from Supabase/Firebase BEFORE serving anything ----
 // (Render's disk is wiped on every deploy; see storage.js). Everything that reads
 // or writes data waits for this promise.
-// IS_CLONE=1 => this process is a cloned bot (started by the main bot, see clones.js)
-const IS_CLONE = process.env.IS_CLONE === '1';
-let cloneModule = null; // set below (main bot only)
 let storageIsReady = false;
 const storageReady = fb.init({
   // a newer deploy took over: stop polling Telegram so it can't write any more
-  onReplaced: async () => {
-    try { bot.stop('replaced'); } catch (e) {}
-    try { if (cloneModule) await cloneModule.stopAll(); } catch (e) {}
-  }
+  onReplaced: async () => { try { bot.stop('replaced'); } catch (e) {} }
 });
 storageReady.then(() => { storageIsReady = true; }).catch(() => {});
 storageReady.catch((err) => {
@@ -33,74 +26,6 @@ const { setupMiniApp } = require('./miniapp-api');
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 const app = express();
-
-// ---- Telegram custom emoji pack importer ----
-// Reads the selected custom-emoji set from Telegram and builds an emoji -> ID map.
-// The set name is taken from the supplied t.me/addemoji/<name> link.
-const CUSTOM_EMOJI_SET_NAME = (process.env.CUSTOM_EMOJI_SET_NAME || 'DSPSIR_by_TgEmojis_bot').trim();
-let customEmojiMap = {};
-let customEmojiPackLoadPromise = null;
-async function loadCustomEmojiPack() {
-  if (customEmojiPackLoadPromise) return customEmojiPackLoadPromise;
-  customEmojiPackLoadPromise = (async () => {
-    try {
-      const set = await bot.telegram.getStickerSet(CUSTOM_EMOJI_SET_NAME);
-      const imported = {};
-      for (const sticker of (set.stickers || [])) {
-        if (sticker && sticker.emoji && sticker.custom_emoji_id) imported[sticker.emoji] = String(sticker.custom_emoji_id);
-      }
-      // Optional manual mappings override imported pack entries.
-      try {
-        const manual = JSON.parse(process.env.CUSTOM_EMOJI_MAP || '{}');
-        if (manual && typeof manual === 'object' && !Array.isArray(manual)) Object.assign(imported, manual);
-      } catch (e) {
-        console.warn('⚠️ CUSTOM_EMOJI_MAP is not valid JSON; using imported pack only.');
-      }
-      customEmojiMap = imported;
-      console.log(`✅ Custom emoji pack loaded: ${set.title || CUSTOM_EMOJI_SET_NAME} (${Object.keys(customEmojiMap).length} mappings)`);
-      return customEmojiMap;
-    } catch (err) {
-      console.warn(`⚠️ Could not load custom emoji pack "${CUSTOM_EMOJI_SET_NAME}": ${err.message}`);
-      // Keep manual mappings usable even if the pack lookup fails.
-      try {
-        const manual = JSON.parse(process.env.CUSTOM_EMOJI_MAP || '{}');
-        if (manual && typeof manual === 'object' && !Array.isArray(manual)) customEmojiMap = manual;
-      } catch (e) {}
-      return customEmojiMap;
-    }
-  })();
-  return customEmojiPackLoadPromise;
-}
-
-function escapeHtml(value) {
-  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-function welcomeAsHtmlWithCustomEmojis(text) {
-  // The default welcome template uses Telegram Markdown's *bold* markers.
-  let html = escapeHtml(text).replace(/\*([^*\n]+)\*/g, '<b>$1</b>');
-  const entries = Object.entries(customEmojiMap).filter(([emoji, id]) => emoji && id)
-    .sort((a, b) => b[0].length - a[0].length);
-  for (const [emoji, id] of entries) {
-    const escaped = emoji.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    html = html.replace(new RegExp(escaped, 'g'), `<tg-emoji emoji-id="${String(id).replace(/[^0-9]/g, '')}">${escapeHtml(emoji)}</tg-emoji>`);
-  }
-  return html;
-}
-async function replyWelcome(ctx, text, extra = {}) {
-  await loadCustomEmojiPack();
-  const payload = { ...extra, parse_mode: 'HTML' };
-  const html = welcomeAsHtmlWithCustomEmojis(text);
-  if (ctx.callbackQuery) {
-    try {
-      const edited = await ctx.editMessageText(html, payload);
-      return typeof edited === 'object' ? edited : ctx.callbackQuery.message;
-    } catch (err) {
-      try { await ctx.deleteMessage(); } catch (e) {}
-    }
-  }
-  return ctx.reply(html, payload);
-}
-
 app.use(express.json());
 
 // In-memory temp state (for multi-step flows like "buy via wallet confirm")
@@ -123,11 +48,6 @@ function mdEscape(text) {
 // Sets up all /admin commands and callback handlers (products, orders,
 // users, coupons, broadcast, settings, backup) — see adminPanel.js.
 const adminPanel = setupAdminPanel(bot, fb, mdEscape);
-
-// Bot cloning (main bot only; clones get a no-op stub). Handlers are registered further down,
-// after the ban / maintenance / channel-join middlewares.
-cloneModule = setupClones(bot, fb, { userState, getAdminState: () => adminPanel.adminState, enabled: !IS_CLONE });
-bot.use(cloneModule.middleware);
 
 async function smartReply(ctx, text, extra = {}) {
   const payload = { parse_mode: 'Markdown', ...extra };
@@ -269,28 +189,16 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
-// Normalize channel values saved as @username, username, or a public t.me URL.
-function normalizeChannelUsername(value) {
-  let handle = String(value || '').trim();
-  handle = handle.replace(/^https?:\/\/(www\.)?t\.me\//i, '');
-  handle = handle.replace(/^@+/, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
-  if (/^-?\d+$/.test(handle)) return handle; // numeric channel ID
-  handle = handle.split('/')[0];
-  return /^[A-Za-z0-9_]{5,}$/.test(handle) ? `@${handle}` : '';
-}
-
 async function checkChannelMembership(telegramId, channelUsername) {
-  const handle = normalizeChannelUsername(channelUsername);
-  if (!handle) {
-    console.error(`Invalid required channel setting: ${String(channelUsername)}`);
-    return true;
-  }
   try {
+    const handle = channelUsername.startsWith('@') ? channelUsername : `@${channelUsername}`;
     const member = await bot.telegram.getChatMember(handle, telegramId);
     return ['member', 'administrator', 'creator'].includes(member.status);
   } catch (err) {
-    console.error(`Channel membership check failed for ${channelUsername} (normalized: ${handle}):`, err.message);
-    return true; // fail open so a config mistake cannot lock everyone out
+    console.error(`Channel membership check failed for ${channelUsername}:`, err.message);
+    // If the bot isn't an admin in the channel or channel is misconfigured,
+    // fail open for that channel so a config mistake doesn't block everyone.
+    return true;
   }
 }
 
@@ -305,10 +213,8 @@ async function getUnjoinedChannels(telegramId, channels) {
 
 async function sendJoinPrompt(ctx, channels) {
   const buttons = channels.map(ch => {
-    const normalized = normalizeChannelUsername(ch.username);
-    const handle = normalized.startsWith('@') ? normalized.slice(1) : normalized;
-    const joinTarget = handle || String(ch.username || '').replace(/^@/, '');
-    return [Markup.button.url(`📢 Join ${ch.label || handle || 'Channel'}`, `https://t.me/${joinTarget}`)];
+    const handle = ch.username.startsWith('@') ? ch.username.slice(1) : ch.username;
+    return [Markup.button.url(`📢 Join ${ch.label || handle}`, `https://t.me/${handle}`)];
   });
   buttons.push([Markup.button.callback('✅ I\'ve Joined All', 'check_joined')]);
 
@@ -355,7 +261,6 @@ bot.action('check_joined', async (ctx) => {
 const staffApply = setupStaffApply(bot, fb, userState, { mdEscape, sendMainMenu, sendMainMenuToUser, fampay, sendZapUpiPaymentLink });
 const features = setupFeatures(bot, fb, userState, adminPanel.adminState, { mdEscape, sendMainMenu, sendMainMenuToUser, fampay, sendZapUpiPaymentLink });
 const developers = setupDevelopers(bot, fb, adminPanel.adminState, { mdEscape });
-cloneModule.register();
 // First boot: default developer categories + the ready-made "Become a Developer" feature
 storageReady.then(() => features.seedDefaults()).catch((e) => console.error('seedDefaults failed:', e && e.message));
 
@@ -396,15 +301,14 @@ async function getMenuFlags(userId) {
   // Owner-built custom features (Admin Panel -> Features) show as menu buttons
   const features = isOwner ? [] : (await fb.getEnabledFeatures()).slice(0, 8).map(f => ({ id: f.id, title: f.title }));
   const meta = await fb.getFeatureMeta();
-  const clone = cloneModule ? await cloneModule.isEnabled() : false;
-  return { isOwner, isStaff, pendingStaff, features, hire: meta.hireEnabled !== false, clone };
+  return { isOwner, isStaff, pendingStaff, features, hire: meta.hireEnabled !== false };
 }
 
 async function sendMainMenu(ctx) {
   const settings = await fb.getBotSettings();
   const text = settings.welcomeMessage.replace('{name}', ctx.from.first_name);
 
-  await replyWelcome(ctx, text, mainMenu(settings, await getMenuFlags(ctx.from.id)));
+  await smartReply(ctx, text, mainMenu(settings, await getMenuFlags(ctx.from.id)));
 }
 
 // Sends a fresh main menu to a user who isn't the one currently chatting
@@ -414,8 +318,8 @@ async function sendMainMenuToUser(userId) {
   const u = await fb.getUser(String(userId));
   const text = settings.welcomeMessage.replace('{name}', (u && u.name) || '');
   const extra = mainMenu(settings, await getMenuFlags(userId));
-  await loadCustomEmojiPack();
-  await bot.telegram.sendMessage(userId, welcomeAsHtmlWithCustomEmojis(text), { parse_mode: 'HTML', ...extra });
+  try { await bot.telegram.sendMessage(userId, text, { parse_mode: 'Markdown', ...extra }); }
+  catch (e) { await bot.telegram.sendMessage(userId, text, extra); }
 }
 
 // Default labels for the built-in menu buttons — admin can override any of
@@ -437,8 +341,7 @@ const DEFAULT_MENU_LABELS = {
   becomestaff: '🧑‍💼 Become a Staff',
   adminpanel: '🛠 Admin Panel',
   hire: '💼 Hire a Developer',
-  staffpanel: '🛠 Staff Panel',
-  clone: '🤖 Clone This Bot'
+  staffpanel: '🛠 Staff Panel'
 };
 
 function mainMenu(settings, flags = {}) {
@@ -454,9 +357,6 @@ function mainMenu(settings, flags = {}) {
     [Markup.button.callback(labels.checkin, 'menu_checkin'), Markup.button.callback(labels.leaderboard, 'menu_leaderboard')],
     [Markup.button.callback(labels.support, 'menu_support'), Markup.button.callback(labels.language, 'menu_language')]
   ];
-
-  // Bot cloning (main bot only, when the owner has the feature ON)
-  if (flags.clone) rows.push([Markup.button.callback(labels.clone, 'clone_home')]);
 
   // Staff: panel button right in the menu (no /command). Everyone else
   // (except owners) can apply to become staff.
@@ -628,7 +528,7 @@ bot.action('agreepayproplan', async (ctx) => {
   await deleteTriggerMessage(ctx);
 
   const paymentSettings = await fb.getPaymentSettings();
-  const qr = await fampay.generateQr(paymentSettings.upiId, settings.price, { ...paymentSettings, orderId: order.id });
+  const qr = await fampay.generateQr(paymentSettings.upiId, settings.price, paymentSettings);
 
   const order = await fb.createOrder({
     userId: String(telegramId),
@@ -649,7 +549,7 @@ bot.action('agreepayproplan', async (ctx) => {
     );
   }
 
-  await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId, gatewayEnvironment: qr.environment || null });
+  await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId });
 
   await sendZapUpiPaymentLink(ctx, order, qr, `Pro Plan (${settings.durationDays} days)`, settings.price);
 });
@@ -1303,7 +1203,7 @@ async function showOrderSummary(ctx, productId, product, appliedCoupon) {
 
   const rows = [
     [Markup.button.callback('💰 Pay via Wallet', `paywallet_${productId}${couponSuffix}`)],
-    [Markup.button.callback('💳 Pay via ORVIX PAY (UPI)', `payzabupi_${productId}${couponSuffix}`)]
+    [Markup.button.callback('💳 Pay via PayX (UPI)', `payzabupi_${productId}${couponSuffix}`)]
   ];
   if (!appliedCoupon) {
     rows.push([Markup.button.callback('🎟 Apply Coupon', `applycoupon_${productId}`)]);
@@ -1351,7 +1251,7 @@ bot.action(/^paywallet_(.+?)(?:~(.+))?$/, async (ctx) => {
     await ctx.answerCbQuery();
     return smartReply(
       ctx,
-      `❌ *Insufficient wallet balance*\n\n💰 Balance: ₹${balance}\n💳 Required: ₹${finalPrice}\n\nORVIX PAY se add money karo pehle.`,
+      `❌ *Insufficient wallet balance*\n\n💰 Balance: ₹${balance}\n💳 Required: ₹${finalPrice}\n\nPayX se add money karo pehle.`,
       navButtons([[Markup.button.callback('➕ Add Money', 'addmoney')]], telegramId)
     );
   }
@@ -1449,7 +1349,9 @@ bot.action(/^agreepay_(.+?)(?:~(.+))?$/, async (ctx) => {
   await ctx.answerCbQuery('Generating QR...');
   await deleteTriggerMessage(ctx);
 
-  // Create the order first so order.id exists before it is passed to the payment gateway.
+  const paymentSettings = await fb.getPaymentSettings();
+  const qr = await fampay.generateQr(paymentSettings.upiId, finalPrice, paymentSettings);
+
   const order = await fb.createOrder({
     userId: String(telegramId),
     productId,
@@ -1465,9 +1367,6 @@ bot.action(/^agreepay_(.+?)(?:~(.+))?$/, async (ctx) => {
     }
   });
 
-  const paymentSettings = await fb.getPaymentSettings();
-  const qr = await fampay.generateQr(paymentSettings.upiId, finalPrice, { ...paymentSettings, orderId: order.id });
-
   if (!qr.success) {
     await fb.updateOrderStatus(order.id, 'failed');
     console.error('FamPay QR generation failed for order', order.id, ':', qr.error);
@@ -1477,7 +1376,7 @@ bot.action(/^agreepay_(.+?)(?:~(.+))?$/, async (ctx) => {
     );
   }
 
-  await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId, gatewayEnvironment: qr.environment || null });
+  await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId });
 
   await sendZapUpiPaymentLink(ctx, order, qr, product.name, finalPrice);
 });
@@ -1696,9 +1595,6 @@ bot.on('photo', async (ctx) => {
 // ============ TEXT HANDLER (for multi-step states) ============
 
 bot.on('text', async (ctx) => {
-  // Clone flow (bot token / admin id) — only active while the user is inside it
-  if (await cloneModule.handleText(ctx)) return;
-
   // Admin wizard steps take priority over the regular user-facing flows
   const adminHandled = await adminPanel.handleAdminText(ctx);
   if (adminHandled) return;
@@ -1815,6 +1711,9 @@ bot.action(/^agreetopup_(\d+)$/, async (ctx) => {
   await ctx.answerCbQuery('Generating QR...');
   await deleteTriggerMessage(ctx);
 
+  const paymentSettings = await fb.getPaymentSettings();
+  const qr = await fampay.generateQr(paymentSettings.upiId, amount, paymentSettings);
+
   const order = await fb.createOrder({
     userId: String(telegramId),
     productId: 'WALLET_TOPUP',
@@ -1823,15 +1722,13 @@ bot.action(/^agreetopup_(\d+)$/, async (ctx) => {
     paymentMethod: 'fampay',
     isWalletTopup: true
   });
-  const paymentSettings = await fb.getPaymentSettings();
-  const qr = await fampay.generateQr(paymentSettings.upiId, amount, { ...paymentSettings, orderId: order.id });
 
   if (!qr.success) {
     await fb.updateOrderStatus(order.id, 'failed');
-    return ctx.reply(`❌ QR generate nahi ho paya. ${qr.error || 'Try again.'}`);
+    return ctx.reply('❌ QR generate nahi ho paya. Try again.');
   }
 
-  await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId, gatewayEnvironment: qr.environment || null });
+  await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId });
 
   await sendZapUpiPaymentLink(ctx, order, qr, 'Wallet Top-up', amount);
 });
@@ -1950,29 +1847,6 @@ async function _checkAndProcessOrder(orderId) {
   }
   if (status !== 'success') {
     return { processed: false, reason: 'still_pending' }; // keep polling
-  }
-
-  // Test-mode success must never trigger real product delivery or wallet credit.
-  // ORVIX PAY records the environment on each order; require an explicit live
-  // environment from the status response or the create-order response we stored.
-  const verifiedEnvironment = String(statusCheck.environment || order.gatewayEnvironment || '').toLowerCase();
-  if (!['live', 'production'].includes(verifiedEnvironment)) {
-    console.error('ORVIX PAY success not fulfilled: live environment not verified:', {
-      orderId, environment: verifiedEnvironment || 'missing'
-    });
-    return { processed: false, reason: verifiedEnvironment === 'test' ? 'test_order_not_fulfilled' : 'environment_unverified' };
-  }
-
-  // If ORVIX PAY returns the paid amount, require it to match this store order.
-  // Missing amount is tolerated for compatibility with gateway responses that
-  // omit it; a reported mismatch is never fulfilled.
-  if (statusCheck.amount != null &&
-      (!Number.isFinite(Number(statusCheck.amount)) ||
-       Math.abs(Number(statusCheck.amount) - Number(order.amount)) > 0.01)) {
-    console.error('ORVIX PAY amount mismatch; order left pending:', {
-      orderId, expected: order.amount, received: statusCheck.amount
-    });
-    return { processed: false, reason: 'amount_mismatch' };
   }
 
   await fb.updateOrderStatus(orderId, 'paid', { famVerifiedAt: Date.now() });
@@ -2155,120 +2029,74 @@ app.get('/', (req, res) => res.send('Bot server running ✅'));
 // child_added/child_changed — instead, we poll the broadcast/DM queues and
 // the products list every few seconds and process anything new.
 
-let broadcastQueueRunning = false;
 async function processBroadcastQueue() {
-  if (broadcastQueueRunning) return;
-  broadcastQueueRunning = true;
-  try {
-    const queue = await fb.getBroadcastQueue();
-    for (const [id, data] of Object.entries(queue)) {
-      if (data.deleteRequested && !data.deleted) {
-        const sentMessages = data.sentMessages || {};
-        const entries = Object.entries(sentMessages);
-        if (entries.length === 0) {
-          await fb.updateBroadcastEntry(id, { deleted: true, deleteError: 'No message references saved' });
-          continue;
-        }
-        let unsentCount = 0;
-        for (const [uid, ref] of entries) {
-          try { await bot.telegram.deleteMessage(ref.chatId, ref.messageId); unsentCount++; }
-          catch (err) { /* Telegram may reject old/already deleted messages */ }
-          await new Promise(r => setTimeout(r, 50));
-        }
-        await fb.updateBroadcastEntry(id, { deleted: true, deletedAt: Date.now(), unsentCount });
-        console.log(`🗑️ Broadcast unsent from ${unsentCount}/${entries.length} chats`);
+  const queue = await fb.getBroadcastQueue();
+
+  for (const [id, data] of Object.entries(queue)) {
+    // ---- Handle unsend requests ----
+    if (data.deleteRequested && !data.deleted) {
+      const sentMessages = data.sentMessages || {};
+      const entries = Object.entries(sentMessages);
+      if (entries.length === 0) {
+        await fb.updateBroadcastEntry(id, { deleted: true, deleteError: 'No message references saved' });
         continue;
       }
-      if (data.sent) continue;
-      // Legacy in-flight broadcasts have no recipient checkpoint. Do not replay them
-      // automatically, because some recipients may already have received the message.
-      if (!data.sentUsers && !data.status) {
-        await fb.updateBroadcastEntry(id, { sent: true, status: 'paused_legacy_no_checkpoint', pausedAt: Date.now() });
-        console.warn(`⚠️ Paused legacy broadcast ${id}: no per-user delivery checkpoint; manual review required.`);
-        continue;
+      let unsentCount = 0;
+      for (const [uid, ref] of entries) {
+        try { await bot.telegram.deleteMessage(ref.chatId, ref.messageId); unsentCount++; }
+        catch (err) { /* too old (48h+) or already gone — skip */ }
+        await new Promise(r => setTimeout(r, 50));
       }
-
-      const users = await fb.getAllUsers();
-      const userIds = Object.keys(users);
-      const sentUsers = { ...(data.sentUsers || {}) };
-      const sentMessages = { ...(data.sentMessages || {}) };
-      const inlineKeyboard = [];
-      if (data.buttonText && data.buttonUrl) inlineKeyboard.push([{ text: data.buttonText, url: data.buttonUrl }]);
-      if (data.isPopup) inlineKeyboard.push([{ text: '❌ Close', callback_data: 'closepopup' }]);
-      const extra = { parse_mode: 'Markdown' };
-      if (inlineKeyboard.length) extra.reply_markup = { inline_keyboard: inlineKeyboard };
-      const prefix = data.isPopup ? '🔔 *Notification*' : '📢 *Announcement*';
-      const fileIds = Array.isArray(data.fileIds) ? data.fileIds : [];
-      const imageIds = Array.isArray(data.imageIds) ? data.imageIds : [];
-      let successCount = Object.values(sentUsers).filter(x => x && x.status === 'sent').length;
-
-      for (const uid of userIds) {
-        const previous = sentUsers[uid];
-        if (previous && previous.status === 'sent') continue;
-        if (data.retryOnlyFailed && (!previous || previous.status !== 'failed')) continue;
-
-        let delivered = false;
-        let lastError = '';
-        for (let attempt = 1; attempt <= 3 && !delivered; attempt++) {
-          try {
-            let sentMsg;
-            if (imageIds.length) {
-              try { sentMsg = await bot.telegram.sendPhoto(uid, imageIds[0], { caption: `${prefix}\n\n${data.message}`, ...extra }); }
-              catch (photoErr) {
-                const desc = String(photoErr.description || photoErr.message || '');
-                if (/parse entities|can't parse|can't find end/i.test(desc)) sentMsg = await bot.telegram.sendPhoto(uid, imageIds[0], { caption: `${prefix}\n\n${data.message}` });
-                else throw photoErr;
-              }
-              for (const imgId of imageIds.slice(1)) {
-                try { await bot.telegram.sendPhoto(uid, imgId); }
-                catch (e) { console.warn(`Broadcast extra photo failed for ${uid}:`, e.message); }
-              }
-            } else {
-              try { sentMsg = await bot.telegram.sendMessage(uid, `${prefix}\n\n${data.message}`, extra); }
-              catch (messageErr) {
-                const desc = String(messageErr.description || messageErr.message || '');
-                if (/parse entities|can't parse|can't find end/i.test(desc)) sentMsg = await bot.telegram.sendMessage(uid, `${prefix}\n\n${data.message}`);
-                else throw messageErr;
-              }
-            }
-            for (const fid of fileIds) {
-              try { await bot.telegram.sendDocument(uid, fid); }
-              catch (e) { console.warn(`Broadcast attachment failed for ${uid}:`, e.message); }
-            }
-            sentMessages[uid] = { chatId: sentMsg.chat.id, messageId: sentMsg.message_id };
-            sentUsers[uid] = { status: 'sent', at: Date.now(), messageId: sentMsg.message_id };
-            await fb.setUserField(uid, 'lastUnseenBroadcastId', id);
-            delivered = true;
-          } catch (e) {
-            lastError = String(e.description || e.message || 'Telegram send failed').slice(0, 300);
-            const retryAfter = Number(e.response && e.response.parameters && e.response.parameters.retry_after || e.parameters && e.parameters.retry_after || 0);
-            const code = Number(e.response && e.response.error_code || e.code || 0);
-            if (retryAfter > 0 && attempt < 3) await new Promise(r => setTimeout(r, retryAfter * 1000));
-            else if ((code >= 500 || /timeout|ECONNRESET|network/i.test(lastError)) && attempt < 3) await new Promise(r => setTimeout(r, attempt * 1200));
-            else break;
-          }
-        }
-        if (!delivered) sentUsers[uid] = { status: 'failed', at: Date.now(), error: lastError };
-        else successCount++;
-        await fb.updateBroadcastEntry(id, {
-          sentUsers, sentMessages, sentCount: successCount,
-          failedCount: Object.values(sentUsers).filter(x => x && x.status === 'failed').length,
-          targetCount: userIds.length, processedCount: Object.keys(sentUsers).length,
-          status: 'sending', lastProgressAt: Date.now()
-        });
-        await new Promise(r => setTimeout(r, 45));
-      }
-
-      const finalFailed = Object.values(sentUsers).filter(x => x && x.status === 'failed').length;
-      await fb.updateBroadcastEntry(id, {
-        sent: true, status: finalFailed ? 'completed_with_errors' : 'completed', sentAt: Date.now(),
-        sentCount: successCount, failedCount: finalFailed, targetCount: userIds.length,
-        seenCount: data.seenCount || 0, sentMessages, sentUsers, retryOnlyFailed: false
-      });
-      console.log(`📢 Broadcast ${id}: ${successCount}/${userIds.length} sent, ${finalFailed} failed`);
+      await fb.updateBroadcastEntry(id, { deleted: true, deletedAt: Date.now(), unsentCount });
+      console.log(`🗑️ Broadcast unsent from ${unsentCount}/${entries.length} chats`);
+      continue;
     }
-  } finally {
-    broadcastQueueRunning = false;
+
+    // ---- Handle new (unsent) broadcasts ----
+    if (data.sent) continue;
+
+    const users = await fb.getAllUsers();
+    const userIds = Object.keys(users);
+
+    const inlineKeyboard = [];
+    if (data.buttonText && data.buttonUrl) inlineKeyboard.push([{ text: data.buttonText, url: data.buttonUrl }]);
+    if (data.isPopup) inlineKeyboard.push([{ text: '❌ Close', callback_data: 'closepopup' }]);
+    const extra = { parse_mode: 'Markdown' };
+    if (inlineKeyboard.length > 0) extra.reply_markup = { inline_keyboard: inlineKeyboard };
+
+    const prefix = data.isPopup ? '🔔 *Notification*' : '📢 *Announcement*';
+    const fileIds = Array.isArray(data.fileIds) ? data.fileIds : [];
+    const imageIds = Array.isArray(data.imageIds) ? data.imageIds : [];
+
+    let successCount = 0;
+    const sentMessages = {};
+
+    for (const uid of userIds) {
+      try {
+        let sentMsg;
+        if (imageIds.length > 0) {
+          sentMsg = await bot.telegram.sendPhoto(uid, imageIds[0], { caption: `${prefix}\n\n${data.message}`, ...extra });
+          for (const imgId of imageIds.slice(1)) {
+            try { await bot.telegram.sendPhoto(uid, imgId); } catch (e) {}
+          }
+        } else {
+          sentMsg = await bot.telegram.sendMessage(uid, `${prefix}\n\n${data.message}`, extra);
+        }
+        for (const fid of fileIds) {
+          try { await bot.telegram.sendDocument(uid, fid); } catch (e) {}
+        }
+        sentMessages[uid] = { chatId: sentMsg.chat.id, messageId: sentMsg.message_id };
+        successCount++;
+        await fb.setUserField(uid, 'lastUnseenBroadcastId', id);
+      } catch (e) { /* user blocked bot — skip */ }
+      await new Promise(r => setTimeout(r, 50));
+    }
+
+    await fb.updateBroadcastEntry(id, {
+      sent: true, sentAt: Date.now(), sentCount: successCount,
+      targetCount: userIds.length, seenCount: 0, sentMessages
+    });
+    console.log(`📢 Broadcast sent to ${successCount}/${userIds.length} users`);
   }
 }
 
@@ -2410,11 +2238,9 @@ app.use((req, res, next) => {
 });
 
 // Telegram Mini App (serves /app + /api/mini/*)
-// (cloned bots have no Mini App — it is served from the main bot's web address)
-if (!IS_CLONE) setupMiniApp(app, bot, fb, fampay, { checkAndProcessOrder, checkAndAlertLowStock });
+setupMiniApp(app, bot, fb, fampay, { checkAndProcessOrder, checkAndAlertLowStock });
 
-// a clone only needs a private local port (0 = any free one) so it never clashes with the main server
-const PORT = IS_CLONE ? 0 : (process.env.PORT || 3000);
+const PORT = process.env.PORT || 3000;
 // Open the port only after data is restored, so nothing is served from empty data
 // Open the port IMMEDIATELY (Render/Telegram need a live port), but keep data routes
 // answering 503 "STARTING" until the database is restored, so nothing is served from empty
@@ -2446,7 +2272,7 @@ bot.catch(async (err, ctx) => {
 // server (which made Render restart-loop), retry until the other instance is gone.
 function launchBot(attempt = 1) {
   console.log('🤖 Starting bot polling (attempt ' + attempt + ')...');
-  bot.launch(() => { if (process.send) { try { process.send({ type: 'ready' }); } catch (e) {} } })
+  bot.launch()
     .then(() => console.log('🤖 Bot polling stopped'))
     .catch((err) => {
       const code = err && err.response && err.response.error_code;
@@ -2456,15 +2282,10 @@ function launchBot(attempt = 1) {
         return setTimeout(() => launchBot(attempt + 1), delay);
       }
       console.error('❌ Bot launch failed:', err);
-      // clone with a revoked/invalid token: exit code 42 tells the main bot not to restart it
-      if (IS_CLONE && code === 401) process.exit(42);
       process.exit(1);
     });
 }
 storageReady.then(async () => { try { await features.seedDefaults(); } catch (e) { console.error('seedDefaults failed:', e.message); } launchBot(); }).catch(() => {});
-
-// Main bot: bring every cloned bot back up after each (re)start / deploy
-storageReady.then(() => { if (!IS_CLONE) return cloneModule.bootAll(); }).catch((e) => console.error('Clone boot failed:', e && e.message));
 
 // Tell the owner(s) loudly if data is NOT being saved to an external database
 storageReady.then(async (st) => {
@@ -2483,11 +2304,8 @@ async function gracefulExit(sig) {
   if (shuttingDown) return;
   shuttingDown = true;
   try { bot.stop(sig); } catch (e) {}
-  try { await Promise.race([Promise.all([fb.shutdownStorage(), cloneModule.stopAll()]), new Promise(r => setTimeout(r, 14000))]); } catch (e) {}
+  try { await Promise.race([fb.shutdownStorage(), new Promise(r => setTimeout(r, 12000))]); } catch (e) {}
   process.exit(0);
 }
 process.once('SIGINT', () => gracefulExit('SIGINT'));
 process.once('SIGTERM', () => gracefulExit('SIGTERM'));
-
-// A clone is a child of the main bot: if the main process goes away, shut down too (no orphans)
-if (IS_CLONE && process.send) process.on('disconnect', () => gracefulExit('disconnect'));

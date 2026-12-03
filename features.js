@@ -250,12 +250,12 @@ function setupFeatures(bot, fb, userState, adminState, { mdEscape, sendMainMenu,
       isFeatureFee: true,
       featureApplication: p.st.data   // everything needed to finish lives on the order
     });
-    const qr = await fampay.generateQr(paymentSettings.upiId, p.f.fee, { ...paymentSettings, orderId: order.id });
+    const qr = await fampay.generateQr(paymentSettings.upiId, p.f.fee, paymentSettings);
     if (!qr.success) {
       await fb.updateOrderStatus(order.id, 'failed');
-      return ctx.reply(`❌ Payment link nahi ban paya. ${qr.error || 'Thodi der baad try karo ya wallet se pay karo.'}`);
+      return ctx.reply('❌ Payment link nahi ban paya. Thodi der baad try karo ya wallet se pay karo.');
     }
-    await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId, gatewayEnvironment: qr.environment || null });
+    await fb.updateOrderStatus(order.id, 'pending', { famOrderId: qr.orderId });
     delete userState[uid];
     await sendZapUpiPaymentLink(ctx, order, qr, `${p.f.title} — Fee`, p.f.fee);
   });

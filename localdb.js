@@ -40,10 +40,7 @@ const FILES = {
   featureMeta: 'featureMeta.json',
   developers: 'developers.json',
   devCategories: 'devCategories.json',
-  paymentSettings: 'paymentSettings.json',
-  storeCategories: 'storeCategories.json',
-  clones: 'clones.json',
-  cloneSettings: 'cloneSettings.json'
+  paymentSettings: 'paymentSettings.json'
 };
 
 // ---- Low-level file read/write with an in-process write queue so
@@ -278,47 +275,10 @@ async function getProductsByCategory(category) {
 }
 
 async function getAllCategories() {
-  const all = await getAllProducts(false);
-  const saved = readCollection('storeCategories');
-  const cats = new Map();
-  Object.values(saved).filter(c => c && c.active !== false).forEach(c => cats.set(String(c.name).toLowerCase(), c.name));
-  Object.values(all).forEach(p => { if (p.category) cats.set(String(p.category).toLowerCase(), p.category); });
-  return [...cats.values()].sort((a, b) => a.localeCompare(b));
-}
-async function createStoreCategory(name) {
-  const clean = String(name || '').trim().replace(/\s+/g, ' ');
-  if (!clean || clean.length > 50) throw new Error('Category must be 1-50 characters.');
-  const key = clean.toLowerCase();
-  const all = readCollection('storeCategories');
-  const existing = Object.values(all).find(c => c && String(c.name).toLowerCase() === key);
-  if (existing) return existing;
-  const id = generateId('sc_');
-  const category = { id, name: clean, active: true, createdAt: Date.now() };
-  await updateCollectionAtomic('storeCategories', c => { c[id] = category; });
-  return category;
-}
-async function renameStoreCategory(oldName, newName) {
-  const clean = String(newName || '').trim().replace(/\s+/g, ' ');
-  if (!clean || clean.length > 50) throw new Error('Category must be 1-50 characters.');
-  const products = readCollection('products');
-  const inUse = Object.values(products).some(p => String(p.category || '').toLowerCase() === String(oldName).toLowerCase());
-  if (inUse) await updateCollectionAtomic('products', all => {
-    for (const [id, product] of Object.entries(all)) if (String(product.category || '').toLowerCase() === String(oldName).toLowerCase()) all[id] = { ...product, category: clean };
-  });
-  await updateCollectionAtomic('storeCategories', cats => {
-    for (const [id, c] of Object.entries(cats)) if (String(c.name).toLowerCase() === String(oldName).toLowerCase()) cats[id] = { ...c, name: clean, updatedAt: Date.now() };
-  });
-  await createStoreCategory(clean);
-  return clean;
-}
-async function deleteStoreCategory(name) {
-  const products = readCollection('products');
-  const inUse = Object.values(products).filter(p => String(p.category || '').toLowerCase() === String(name).toLowerCase()).length;
-  if (inUse) return { deleted: false, inUse };
-  await updateCollectionAtomic('storeCategories', cats => {
-    for (const [id, c] of Object.entries(cats)) if (String(c.name).toLowerCase() === String(name).toLowerCase()) delete cats[id];
-  });
-  return { deleted: true, inUse: 0 };
+  const all = await getAllProducts(true);
+  const cats = new Set();
+  Object.values(all).forEach(p => cats.add(p.category));
+  return [...cats];
 }
 
 async function getProduct(productId) {
@@ -632,16 +592,16 @@ async function processReferralBonus(buyerTelegramId, orderAmount) {
 
 // ================= PRO PLAN / VIP =================
 
-// ================= PAYMENT SETTINGS (ORVIX PAY) =================
-// ORVIX PAY token is intentionally NOT stored in editable bot settings.
-// Configure ORVIX_PAY_TOKEN in the Node host environment.
+// ================= PAYMENT SETTINGS (PayX) =================
+// Lets the admin override the .env values from inside the bot — the .env
+// values are used as the initial defaults on first run.
 
 async function getPaymentSettings() {
   const s = readCollection('paymentSettings');
   if (Object.keys(s).length) return s;
   return {
-    apiKey: '',
-    baseUrl: process.env.ORVIX_PAY_BASE_URL || 'https://codertufan.bond/api',
+    apiKey: process.env.PAYX_API_KEY || '',
+    baseUrl: process.env.PAYX_BASE_URL || 'https://payx-q1nn.onrender.com',
     upiId: process.env.FAMPAY_UPI_ID || '',
     termsAndConditions: '📜 *Payment Terms & Conditions*\n\n1. Payment is non-refundable once the product is delivered.\n2. Verification is automatic and may take up to 30 seconds after you pay.\n3. Do not close this chat until you receive confirmation.\n4. In case of a failed payment, contact support with your UTR number.'
   };
@@ -651,8 +611,8 @@ async function updatePaymentSettings(updates) {
   return updateCollectionAtomic('paymentSettings', (current) => {
     const hasData = Object.keys(current).length > 0;
     const base = hasData ? current : {
-      apiKey: '',
-      baseUrl: process.env.ORVIX_PAY_BASE_URL || 'https://codertufan.bond/api',
+      apiKey: process.env.PAYX_API_KEY || '',
+      baseUrl: process.env.PAYX_BASE_URL || 'https://payx-q1nn.onrender.com',
       upiId: process.env.FAMPAY_UPI_ID || '',
       termsAndConditions: '📜 *Payment Terms & Conditions*\n\n1. Payment is non-refundable once the product is delivered.\n2. Verification is automatic and may take up to 30 seconds after you pay.\n3. Do not close this chat until you receive confirmation.\n4. In case of a failed payment, contact support with your UTR number.'
     };
@@ -894,39 +854,6 @@ async function restoreFromBackup(backupObj) {
       await writeCollection(key, backupObj[key]);
     }
   }
-}
-
-
-// ================= CLONES (bot cloning feature, see clones.js) =================
-
-async function getClones() { return readCollection('clones'); }
-async function getClone(id) { return readCollection('clones')[String(id)] || null; }
-async function saveClone(id, rec) {
-  await updateCollectionAtomic('clones', c => { c[String(id)] = rec; });
-  return rec;
-}
-async function updateClone(id, patch) {
-  id = String(id);
-  return updateCollectionAtomic('clones', c => {
-    if (!c[id]) return { __value: null };
-    c[id] = { ...c[id], ...patch, updatedAt: Date.now() };
-    return { __value: c[id] };
-  });
-}
-async function deleteClone(id) {
-  await updateCollectionAtomic('clones', c => { delete c[String(id)]; });
-}
-async function getCloneSettings() {
-  const s = readCollection('cloneSettings') || {};
-  return {
-    enabled: s.enabled !== false,
-    perUserLimit: Number.isFinite(s.perUserLimit) ? s.perUserLimit : 1,
-    maxTotal: Number.isFinite(s.maxTotal) ? s.maxTotal : 5
-  };
-}
-async function updateCloneSettings(patch) {
-  await updateCollectionAtomic('cloneSettings', s => { Object.assign(s, patch); });
-  return getCloneSettings();
 }
 
 // ================= ADMIN CHECK =================
@@ -1226,9 +1153,6 @@ module.exports = {
   getAllProducts,
   getProductsByCategory,
   getAllCategories,
-  createStoreCategory,
-  renameStoreCategory,
-  deleteStoreCategory,
   getProduct,
   searchProducts,
   createProduct,
@@ -1305,13 +1229,6 @@ module.exports = {
   updateDeveloper,
   removeDeveloper,
   addUserBadge,
-  getClones,
-  getClone,
-  saveClone,
-  updateClone,
-  deleteClone,
-  getCloneSettings,
-  updateCloneSettings,
   init,
   flushStorage: storage.flush,
   shutdownStorage: storage.shutdown,

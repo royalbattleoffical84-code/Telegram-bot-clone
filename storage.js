@@ -169,14 +169,7 @@ function makeRemote() {
 }
 
 // ---------------- state ----------------
-// Each cloned bot stores its data under its own key prefix (STORAGE_KEY_PREFIX), so clones never
-// see the main bot's data (or each other's) even though they share one Firebase/Supabase project.
-const KEY_PREFIX = String(process.env.STORAGE_KEY_PREFIX || '').trim();
-function withPrefix(r) {
-  if (!r || !KEY_PREFIX) return r;
-  return { name: r.name, get: (k) => r.get(KEY_PREFIX + k), set: (k, v) => r.set(KEY_PREFIX + k, v) };
-}
-const remote = withPrefix(makeRemote());
+const remote = makeRemote();
 let hooks = null;
 let enabled = false;
 let frozen = false;           // true once another instance has taken over
